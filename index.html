@@ -95,6 +95,9 @@
   #btn-rec { width: 64px !important; height: 64px !important; background: var(--rec); box-shadow: 0 0 0 4px rgba(255,59,92,.25); }
   #btn-rec.on { animation: pulse 1s infinite; border-radius: 18px; }
   @keyframes pulse { 50% { box-shadow: 0 0 0 10px rgba(255,59,92,.1); } }
+.meterbar { height: 8px; background: var(--card2); border-radius: 99px; overflow: hidden; }
+  .meterbar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--acc2), var(--warn) 75%, var(--rec)); transition: width .05s; }
+  #meter { position: absolute; left: 16px; right: 16px; top: 4px; height: 4px; display: none; }
   #time { font-variant-numeric: tabular-nums; font-weight: 700; min-width: 92px; text-align: center; }
   #time small { display: block; font-weight: 500; color: var(--dim); font-size: 11px; }
 
@@ -182,6 +185,7 @@
   <button id="btn-play" title="Tocar">▶︎</button>
   <button id="btn-rec" title="Gravar">●</button>
   <div id="time">0:00.0<small>/ 0:00</small></div>
+  <div id="meter" class="meterbar"><i></i></div>
 </div>
 <div id="status"></div>
 
@@ -192,6 +196,15 @@
       <div style="font-weight:600; margin-bottom:6px">Servidor do YouTube</div>
       <input type="url" id="set-server" placeholder="https://seu-app.onrender.com">
       <p class="muted" style="margin:6px 0 0">Endereço do servidor que puxa o áudio do link. Se o app estiver rodando no próprio servidor, deixe em branco.</p>
+    </div>
+    <div>
+      <div style="font-weight:600; margin-bottom:6px">Microfone</div>
+      <select id="set-mic"><option value="">Padrão do aparelho</option></select>
+      <div class="row" style="margin-top:8px">
+        <button class="small ghost" id="btn-test-mic">🎙️ Testar microfone</button>
+        <div id="set-meter" class="meterbar grow"><i></i></div>
+      </div>
+      <p class="muted" style="margin:6px 0 0">Fale no microfone durante o teste: a barra tem que mexer. Se não mexer, escolha outro da lista.</p>
     </div>
     <div>
       <div style="font-weight:600; margin-bottom:6px">Sincronia da voz</div>
@@ -227,6 +240,7 @@ const S = {
   sources: [], chains: new Map(),
   beatVol: 0.9,
   latencyMs: +(localStorage.latencyMs ?? 0),
+  micId: localStorage.micId || '', testingMic: false,
   server: localStorage.server ?? '',
 };
 let master = null, beatGain = null;
@@ -607,14 +621,40 @@ class Rec extends AudioWorkletProcessor {
 }
 registerProcessor('rec', Rec);`;
 
+// constraints do microfone escolhido
+function micConstraints() {
+  const a = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  if (S.micId) a.deviceId = { exact: S.micId };
+  return { audio: a };
+}
+async function openStream() {
+  try { return await navigator.mediaDevices.getUserMedia(micConstraints()); }
+  catch (e) {
+    if (S.micId && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) { // microfone salvo sumiu
+      S.micId = ''; localStorage.micId = '';
+      return await navigator.mediaDevices.getUserMedia(micConstraints());
+    }
+    throw e;
+  }
+}
+// lista os microfones (os nomes só aparecem depois de liberar o acesso)
+async function listMics() {
+  const sel = $('#set-mic');
+  const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  sel.innerHTML = '<option value="">Padrão do aparelho</option>' +
+    devs.map((d, i) => `<option value="${d.deviceId}">${d.label || 'Microfone ' + (i + 1)}</option>`).join('');
+  sel.value = devs.some(d => d.deviceId === S.micId) ? S.micId : '';
+}
+
 async function getMic() {
   if (mic) return mic;
   const ctx = ensureCtx();
   setSession('play-and-record');
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-    echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 } });
+  const stream = await openStream();
+  if (ctx.state !== 'running') await ctx.resume();
   const src = ctx.createMediaStreamSource(stream);
   const sink = ctx.createGain(); sink.gain.value = 0; sink.connect(ctx.destination);
+  const an = ctx.createAnalyser(); an.fftSize = 1024; src.connect(an);
   try {
     if (!workletLoaded) { await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([REC_WORKLET], { type: 'application/javascript' }))); workletLoaded = true; }
     recNode = new AudioWorkletNode(ctx, 'rec', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
@@ -625,55 +665,99 @@ async function getMic() {
     recNode.onaudioprocess = e => { if (S.recording) recChunks.push({ t: e.playbackTime - 4096 / ctx.sampleRate, d: e.inputBuffer.getChannelData(0).slice() }); };
   }
   src.connect(recNode).connect(sink);
-  mic = { stream, src, sink };
+  // gravador reserva: no iPhone o caminho acima às vezes chega mudo
+  let rec = null;
+  try { rec = new MediaRecorder(stream); } catch {}
+  mic = { stream, src, sink, an, rec };
+  listMics().catch(() => {});
   return mic;
 }
 // solta o microfone depois de gravar: no iPhone, com o microfone aberto o som sai baixo
 function releaseMic() {
   if (!mic) return;
   mic.stream.getTracks().forEach(t => t.stop());
-  try { mic.src.disconnect(); recNode.disconnect(); mic.sink.disconnect(); } catch {}
+  try { mic.src.disconnect(); recNode.disconnect(); mic.sink.disconnect(); mic.an.disconnect(); } catch {}
   mic = null; recNode = null;
   setSession('playback');
 }
+// nível do microfone (0..1)
+function micLevel() {
+  if (!mic) return 0;
+  const d = new Float32Array(mic.an.fftSize); mic.an.getFloatTimeDomainData(d);
+  let p = 0; for (const v of d) p = Math.max(p, Math.abs(v));
+  return Math.min(1, Math.sqrt(p) * 1.2);
+}
+function meterLoop() {
+  if (!S.recording && !S.testingMic) { $('#meter').style.display = 'none'; return; }
+  const lv = micLevel();
+  $('#meter').style.display = 'block';
+  $('#meter i').style.width = (lv * 100) + '%';
+  if (S.testingMic) $('#set-meter i').style.width = (lv * 100) + '%';
+  requestAnimationFrame(meterLoop);
+}
 
+let mrChunks = [], mrStart = 0;
 async function toggleRec() {
   if (S.recording) return finishRec();
+  if (S.testingMic) await stopMicTest();
   if (!S.tracks.length) newTrack();
   const tr = S.tracks[S.armed];
   try { await getMic(); }
-  catch (e) { return status('Preciso de acesso ao microfone. Libere nos ajustes do navegador e tente de novo.', { err: true }); }
+  catch (e) { return status('Não consegui abrir o microfone (' + e.name + '). Libere o microfone para este site nos ajustes do Safari e tente de novo.', { err: true }); }
   stop();
   const ctx = S.ctx;
-  setSession('play-and-record');
-  recChunks = [];
+  recChunks = []; mrChunks = []; mrStart = 0;
+  if (mic.rec) {
+    mic.rec.ondataavailable = e => { if (e.data && e.data.size) mrChunks.push(e.data); };
+    mic.rec.onstart = () => { mrStart = ctx.currentTime; };
+    try { mic.rec.start(); mrStart = ctx.currentTime; } catch { mic.rec = null; }
+  }
   const t0 = ctx.currentTime + 0.12;
   startSources(t0, S.pos, tr); // não toca a própria faixa (você grava sem retorno)
   S.playing = true; S.recording = true; S.startCtx = t0; S.startPos = S.pos; recT0 = t0;
   $('#btn-rec').classList.add('on'); $('#btn-rec').textContent = '■'; $('#btn-play').disabled = true;
   document.querySelectorAll('.lane')[1 + S.armed]?.classList.add('sel');
-  tick();
+  tick(); meterLoop();
 }
+
+const peakOf = a => { let p = 0; for (let i = 0; i < a.length; i += 8) p = Math.max(p, Math.abs(a[i])); return p; };
 
 async function finishRec() {
   const ctx = S.ctx, tr = S.tracks[S.armed];
-  if (recNode.port) { await new Promise(r => { const h = e => { if (e.data === 'done') { recNode.port.removeEventListener('message', h); r(); } }; recNode.port.addEventListener('message', h); recNode.port.postMessage('flush'); }); }
+  if (recNode && recNode.port) {
+    // pega o último pedaço (com limite de tempo, para nunca travar)
+    await Promise.race([new Promise(r => { const h = e => { if (e.data === 'done') { recNode.port.removeEventListener('message', h); r(); } }; recNode.port.addEventListener('message', h); recNode.port.postMessage('flush'); }),
+      new Promise(r => setTimeout(r, 400))]);
+  }
   S.recording = false;
   const startPos = S.startPos;
   stop();
   $('#btn-rec').classList.remove('on'); $('#btn-rec').textContent = '●'; $('#btn-play').disabled = false;
   $('#rec-region').style.display = 'none';
-  const chunks = recChunks;
+  const chunks = recChunks; recChunks = [];
+  let mrBlob = null;
+  if (mic && mic.rec && mic.rec.state !== 'inactive') {
+    mrBlob = await new Promise(r => { mic.rec.onstop = () => r(new Blob(mrChunks, { type: mic.rec.mimeType || 'audio/mp4' })); mic.rec.stop(); setTimeout(() => r(null), 3000); });
+  }
   releaseMic();
-  // junta os pedaços a partir do instante em que o beat começou + compensação de atraso
   const sr = S.sr, lat = S.latencyMs / 1000 + (ctx.baseLatency || 0) + (ctx.outputLatency || 0);
   const tStart = recT0 + lat;
+  // 1) caminho principal: amostras do AudioWorklet
   let total = 0; for (const c of chunks) total += c.d.length;
   const all = new Float32Array(total); let o = 0, t0chunk = chunks.length ? chunks[0].t : tStart;
   for (const c of chunks) { all.set(c.d, o); o += c.d.length; }
-  const skip = Math.max(0, Math.round((tStart - t0chunk) * sr));
-  const take = all.subarray(Math.min(skip, all.length));
-  recChunks = [];
+  let take = all.subarray(Math.min(Math.max(0, Math.round((tStart - t0chunk) * sr)), all.length));
+  // 2) reserva: se veio mudo/vazio, usa o MediaRecorder
+  if ((take.length < sr * 0.3 || peakOf(take) < 1e-4) && mrBlob && mrBlob.size) {
+    try {
+      const buf = await ctx.decodeAudioData(await mrBlob.arrayBuffer());
+      const d = buf.getChannelData(0);
+      take = d.subarray(Math.min(Math.max(0, Math.round((tStart - mrStart) * sr)), d.length));
+    } catch (e) { console.warn('decode MediaRecorder', e); }
+  }
+  if (take.length >= sr * 0.3 && peakOf(take) < 1e-4) {
+    return status('O microfone não captou som. Em ⚙️ Ajustes, escolha outro microfone e use "Testar microfone".', { err: true, ms: 8000 });
+  }
   if (take.length < sr * 0.3) { status('Gravação muito curta.'); return; }
   // escreve na faixa (substitui só o trecho gravado — dá para regravar um pedaço)
   const at = Math.round(startPos * sr), end = at + take.length;
@@ -694,6 +778,16 @@ async function finishRec() {
   layoutLanes();
   await processTrack(tr, hadProc ? [at, end] : null);
   saveSoon();
+}
+
+async function startMicTest() {
+  try { await getMic(); } catch (e) { return status('Não consegui abrir o microfone (' + e.name + ').', { err: true }); }
+  S.testingMic = true; $('#btn-test-mic').textContent = '⏹ Parar teste'; meterLoop();
+}
+async function stopMicTest() {
+  S.testingMic = false; $('#btn-test-mic').textContent = '🎙️ Testar microfone';
+  $('#set-meter i').style.width = '0';
+  if (!S.recording) releaseMic();
 }
 
 // =================== linha do tempo ===================
@@ -825,9 +919,12 @@ function bind() {
   tl.addEventListener('pointerdown', e => { seekFromEvent(e); const mv = ev => seekFromEvent(ev); tl.addEventListener('pointermove', mv); addEventListener('pointerup', () => tl.removeEventListener('pointermove', mv), { once: true }); });
   // ajustes
   const lat = $('#set-latency');
-  $('#btn-settings').onclick = () => { $('#set-server').value = S.server; lat.value = S.latencyMs; lat.nextElementSibling.textContent = S.latencyMs + 'ms'; $('#settings').showModal(); };
+  $('#btn-settings').onclick = () => { listMics().catch(() => {}); $('#set-server').value = S.server; lat.value = S.latencyMs; lat.nextElementSibling.textContent = S.latencyMs + 'ms'; $('#settings').showModal(); };
   lat.oninput = () => { S.latencyMs = +lat.value; lat.nextElementSibling.textContent = lat.value + 'ms'; localStorage.latencyMs = lat.value; };
+  $('#set-mic').onchange = async e => { S.micId = e.target.value; localStorage.micId = S.micId; if (S.testingMic) { await stopMicTest(); startMicTest(); } };
+  $('#btn-test-mic').onclick = () => S.testingMic ? stopMicTest() : startMicTest();
   $('#set-server').onchange = e => { S.server = e.target.value.trim(); localStorage.server = S.server; };
+  $('#settings').addEventListener('close', () => { if (S.testingMic) stopMicTest(); });
   $('#btn-close-settings').onclick = () => { S.server = $('#set-server').value.trim(); localStorage.server = S.server; $('#settings').close(); };
   $('#btn-clear').onclick = async () => {
     if (!confirm('Apagar o beat e todas as gravações?')) return;
