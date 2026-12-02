@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: estudio-voz
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: MAX_MINUTES
+        value: "12"
